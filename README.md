@@ -9,23 +9,21 @@ sid-live is a live-coding environment for the Commodore 64's SID (Sound Interfac
 ### Get it
 
 ```bash
-wget https://github.com/chr15m/sid-live/releases/latest/download/sid-live
-chmod +x ./sid-live
+wget https://github.com/chr15m/sidlive/releases/latest/download/sidlive.mjs
+chmod +x ./sid-live.mjs
 
 # Optional: move to your path for easy access e.g.:
-# mv ./sid-live ~/bin
+# mv ./sidlive.mjs ~/bin
 ```
 
 ### Run it
 
 ```shell
-sid-live myscript.cljs
+sidlive.mjs mysong.cljs
 ```
 
 ### Examples
 
 ```clojure
-
-[]
 
 ```
