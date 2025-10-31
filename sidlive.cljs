@@ -6,6 +6,7 @@
     [clojure.tools.cli :as cli]
     [promesa.core :as p]
     ["fs" :as fs]
+    ["serialport" :as serial]
     [nbb.core :refer [*file*]]))
 
 (def cli-options
@@ -24,8 +25,23 @@
   "Write a value to a SID register."
   [port register value]
   (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)]
-    (.write port (js/Buffer.from #js [write-command value]))
-    (p/delay 1)))
+    (js/console.log write-command value)
+    (try
+      (.write port (js/Buffer.from #js [write-command value]))
+      (catch :default e (js/console.error e)))))
+
+(defn open [port-path]
+  (js/Promise.
+    (fn [res err]
+      (print "Opening SIDBlaster on" port-path)
+      (let [port (serial/SerialPort.
+                   #js {:path port-path
+                        :baudRate 500000
+                        :dataBits 8
+                        :parity "none"
+                        :stopBits 1}
+                   err)]
+        (.on port "open" #(res port))))))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
@@ -33,19 +49,51 @@
       errors
       (do
         (doseq [error errors]
-          (println error))
+          (print error))
         (print-usage summary)
         (js/process.exit 1))
-
+      
       (:help options)
       (do
         (print-usage summary)
         (js/process.exit 0))
-
+      
       :else
-      (let [song-file (last arguments)]
-        (when (and song-file (str/ends-with? song-file ".cljs"))
-          (println "helloworld" song-file))))))
+      (do
+        (let [song-file (last arguments)]
+          (when (and song-file (str/ends-with? song-file ".cljs"))
+            (print "watching:" song-file)))
+        (p/let [port-path (:port options)
+                port (p/catch (open port-path) (fn [err] {:error err}))]
+          (if (:error port)
+            (do
+              (js/console.error (.toString (:error port)))
+              (print "Couldn't connect to the SIDBlaster.")
+              (js/process.exit 1))
+            (p/do!
+              (print "Playing middle C...")
+
+              (let [middle-c-freq 261.63
+                    freq-value (js/Math.floor (* (/ middle-c-freq 1000000) 16777216))
+                    freq-low (bit-and freq-value 0xFF)
+                    freq-high (bit-and (bit-shift-right freq-value 8) 0xFF)]
+
+                (print "one")
+                (write-sid-register port 0x00 freq-low)
+                (write-sid-register port 0x01 freq-high)
+                (write-sid-register port 0x05 0x09)
+                (write-sid-register port 0x06 0x00)
+                (write-sid-register port 0x18 0x0F)
+                (write-sid-register port 0x04 0x21)
+
+                (p/delay 250)
+
+                (print "two")
+                (write-sid-register port 0x04 0x20)
+                (write-sid-register port 0x18 0x00)
+
+                (println "Done!")
+                (.close port)))))))))
 
 (defn get-args [argv]
   (if *file*
