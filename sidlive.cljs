@@ -24,11 +24,26 @@
 (defn write-sid-register
   "Write a value to a SID register."
   [port register value]
-  (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)]
-    (js/console.log write-command value)
-    (try
-      (.write port (js/Buffer.from #js [write-command value]))
-      (catch :default e (js/console.error e)))))
+  (p/create
+    (fn [resolve reject]
+      (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)
+            buffer (js/Buffer.from #js [write-command value])]
+        (js/console.log "Writing register" register "=" value
+                        "command:" write-command
+                        "buffer:" (.toString buffer "hex"))
+        (try
+          (.write port buffer
+                  (fn [err]
+                    (if err
+                      (do
+                        (js/console.error "Write error:" err)
+                        (reject err))
+                      (do
+                        (js/console.log "Write completed for register" register)
+                        (resolve true)))))
+          (catch :default e
+            (js/console.error "Write exception:" e)
+            (reject e)))))))
 
 (defn open [port-path]
   (js/Promise.
@@ -73,10 +88,10 @@
             (p/do!
               (print "Playing middle C...")
 
-              (let [middle-c-freq 261.63
-                    freq-value (js/Math.floor (* (/ middle-c-freq 1000000) 16777216))
-                    freq-low (bit-and freq-value 0xFF)
-                    freq-high (bit-and (bit-shift-right freq-value 8) 0xFF)]
+              (p/let [middle-c-freq 261.63
+                      freq-value (js/Math.floor (* (/ middle-c-freq 1000000) 16777216))
+                      freq-low (bit-and freq-value 0xFF)
+                      freq-high (bit-and (bit-shift-right freq-value 8) 0xFF)]
 
                 (print "one")
                 (write-sid-register port 0x00 freq-low)
