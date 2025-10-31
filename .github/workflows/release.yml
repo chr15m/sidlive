@@ -1,0 +1,43 @@
+name: Create a single-file mjs release
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required to create a release
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20' # Specify a Node.js version
+
+      - name: Install dependencies
+        run: pnpm i
+
+      - name: Build mjs
+        run: npx shrinkwrap ${{ github.event.repository.name }}.cljs ${{ github.event.repository.name }}.mjs
+
+      - name: Create Release and Upload Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ github.event.repository.name }}.mjs
+          tag_name: release-${{ github.run_number }}-${{ github.sha }} # Creates a unique tag for the release
+          name: Release ${{ github.run_number }}
+          body: |
+            Automated release of the standalone mjs module.
+            Commit: ${{ github.sha }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
