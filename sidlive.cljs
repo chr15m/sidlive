@@ -8,7 +8,7 @@
     ["path" :refer [basename]]
     ["serialport" :as serial]
     ["node-watch$default" :as watch]
-    [nbb.core :refer [*file*]]))
+    [nbb.core :refer [load-file *file*]]))
 
 (def cli-options
   [["-p" "--port PORT" "Serial port for SIDBlaster"
@@ -29,9 +29,6 @@
     (fn [resolve reject]
       (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)
             buffer (js/Buffer.from #js [write-command value])]
-        (js/console.log "Writing register" register "=" value
-                        "command:" write-command
-                        "buffer:" (.toString buffer "hex"))
         (try
           (.write port buffer
                   (fn [err]
@@ -39,9 +36,7 @@
                       (do
                         (js/console.error "Write error:" err)
                         (reject err))
-                      (do
-                        (js/console.log "Write completed for register" register)
-                        (resolve true)))))
+                      (resolve true))))
           (catch :default e
             (js/console.error "Write exception:" e)
             (reject e)))))))
@@ -59,10 +54,16 @@
                    err)]
         (.on port "open" #(res port))))))
 
+(defn reload-loop-file [filename]
+  (p/let [result (load-file filename)]
+             (print "Result:" result)))
+
 (defn start-watcher [song-file]
   (watch #js [song-file]
-         (fn [_event-type filename]
-           (print "Reloading" (basename filename)))))
+         (fn [event-type filename]
+           (print event-type)
+           (print "Reloading" (basename filename))
+           (reload-loop-file filename))))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
@@ -73,20 +74,19 @@
           (print error))
         (print-usage summary)
         (js/process.exit 1))
-      
+
       (:help options)
       (do
         (print-usage summary)
         (js/process.exit 0))
-      
+
       :else
-      (do
-        (let [song-file (last arguments)]
-          (when-not (fs/existsSync song-file)
-            (println "Error: File does not exist:" song-file)
-            (js/process.exit 1))
-          (print "watching:" song-file)
-          (start-watcher song-file))
+      (let [song-file (last arguments)]
+        (when-not (fs/existsSync song-file)
+          (println "Error: File does not exist:" song-file)
+          (js/process.exit 1))
+        (print "watching:" song-file)
+        (start-watcher song-file)
         (p/let [port-path (:port options)
                 port (p/catch (open port-path) (fn [err] {:error err}))]
           (if (:error port)
@@ -95,6 +95,8 @@
               (print "Couldn't connect to the SIDBlaster.")
               (js/process.exit 1))
             (p/do!
+              (reload-loop-file song-file)
+
               (print "Playing middle C...")
 
               (p/let [middle-c-freq 261.63
@@ -102,7 +104,6 @@
                       freq-low (bit-and freq-value 0xFF)
                       freq-high (bit-and (bit-shift-right freq-value 8) 0xFF)]
 
-                (print "one")
                 (write-sid-register port 0x00 freq-low)
                 (write-sid-register port 0x01 freq-high)
                 (write-sid-register port 0x05 0x09)
@@ -112,7 +113,6 @@
 
                 (p/delay 250)
 
-                (print "two")
                 (write-sid-register port 0x04 0x20)
                 (write-sid-register port 0x18 0x00)
 
