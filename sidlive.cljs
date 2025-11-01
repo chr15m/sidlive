@@ -8,12 +8,15 @@
     ["path" :refer [basename]]
     ["serialport" :as serial]
     ["node-watch$default" :as watch]
+    ["nanotimer$default" :as NanoTimer]
     [nbb.core :refer [load-file *file*]]))
 
 (def cli-options
   [["-p" "--port PORT" "Serial port for SIDBlaster"
     :default "/dev/ttyUSB0"]
    ["-h" "--help" "Show this help"]])
+
+(def loop-data (atom nil))
 
 (defn print-usage [summary]
   (println "Usage:")
@@ -56,7 +59,8 @@
 
 (defn reload-loop-file [filename]
   (p/let [result (load-file filename)]
-             (print "Result:" result)))
+    (reset! loop-data result)
+    (js/console.log "Loop data loaded.")))
 
 (defn start-watcher [song-file]
   (watch #js [song-file]
@@ -64,6 +68,17 @@
            (print event-type)
            (print "Reloading" (basename filename))
            (reload-loop-file filename))))
+
+(defn start-audio-engine [_port]
+  (let [timer (NanoTimer.)
+        bpm (or (:bpm @loop-data) 120)
+        beat-ms (/ 60000 bpm)]
+    (js/console.log (str "Starting timer with BPM: " bpm " (beat: " beat-ms "ms)"))
+    (.setInterval timer
+                  (fn []
+                    (js/console.log "Beat!"))
+                  []
+                  (str beat-ms "m"))))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
@@ -94,30 +109,8 @@
               (js/console.error (.toString (:error port)))
               (print "Couldn't connect to the SIDBlaster.")
               (js/process.exit 1))
-            (p/do!
-              (reload-loop-file song-file)
-
-              (print "Playing middle C...")
-
-              (p/let [middle-c-freq 261.63
-                      freq-value (js/Math.floor (* (/ middle-c-freq 1000000) 16777216))
-                      freq-low (bit-and freq-value 0xFF)
-                      freq-high (bit-and (bit-shift-right freq-value 8) 0xFF)]
-
-                (write-sid-register port 0x00 freq-low)
-                (write-sid-register port 0x01 freq-high)
-                (write-sid-register port 0x05 0x09)
-                (write-sid-register port 0x06 0x00)
-                (write-sid-register port 0x18 0x0F)
-                (write-sid-register port 0x04 0x21)
-
-                (p/delay 250)
-
-                (write-sid-register port 0x04 0x20)
-                (write-sid-register port 0x18 0x00)
-
-                (println "Done!")
-                (.close port)))))))))
+            (p/let [_ (reload-loop-file song-file)]
+              (start-audio-engine port))))))))
 
 (defn get-args [argv]
   (if *file*
