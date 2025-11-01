@@ -2,11 +2,12 @@
 (ns sidlive
   {:clj-kondo/config '{:lint-as {promesa.core/let clojure.core/let}}}
   (:require
-    [clojure.string :as str]
     [clojure.tools.cli :as cli]
     [promesa.core :as p]
     ["fs" :as fs]
+    ["path" :refer [basename]]
     ["serialport" :as serial]
+    ["node-watch$default" :as watch]
     [nbb.core :refer [*file*]]))
 
 (def cli-options
@@ -58,6 +59,11 @@
                    err)]
         (.on port "open" #(res port))))))
 
+(defn start-watcher [song-file]
+  (watch #js [song-file]
+         (fn [_event-type filename]
+           (print "Reloading" (basename filename)))))
+
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
     (cond
@@ -76,8 +82,11 @@
       :else
       (do
         (let [song-file (last arguments)]
-          (when (and song-file (str/ends-with? song-file ".cljs"))
-            (print "watching:" song-file)))
+          (when-not (fs/existsSync song-file)
+            (println "Error: File does not exist:" song-file)
+            (js/process.exit 1))
+          (print "watching:" song-file)
+          (start-watcher song-file))
         (p/let [port-path (:port options)
                 port (p/catch (open port-path) (fn [err] {:error err}))]
           (if (:error port)
