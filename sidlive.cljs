@@ -27,6 +27,36 @@
 (def reconciliation-interval-ms 100)
 (def look-ahead-ms 120)
 
+(def base-frequencies
+  {"C" 16.35
+   "C#" 17.32
+   "D" 18.35
+   "D#" 19.45
+   "E" 20.60
+   "F" 21.83
+   "F#" 23.12
+   "G" 24.50
+   "G#" 25.96
+   "A" 27.50
+   "A#" 29.14
+   "B" 30.87})
+
+(defn parse-note
+  "Parse a note keyword like :A#5 into {:note 'A#' :octave 5}"
+  [note-kw]
+  (let [note-str (name note-kw)
+        matches (re-matches #"([A-G][#-]?)(\d+)" note-str)]
+    (when matches
+      {:note (.replace (nth matches 1) "-" "")
+       :octave (js/Number (nth matches 2))})))
+
+(defn note->frequency
+  "Convert a note keyword like :A#5 or :D-5 to frequency in Hz"
+  [note-kw]
+  (when-let [{:keys [note octave]} (parse-note note-kw)]
+    (when-let [base-freq (get base-frequencies note)]
+      (* base-freq (js/Math.pow 2 octave)))))
+
 (declare reconcile)
 
 (defn print-usage [summary]
