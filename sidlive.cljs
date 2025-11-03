@@ -2,6 +2,7 @@
 (ns sidlive
   {:clj-kondo/config '{:lint-as {promesa.core/let clojure.core/let}}}
   (:require
+    [clojure.set :as set]
     [clojure.tools.cli :as cli]
     [promesa.core :as p]
     ["fs" :as fs]
@@ -16,7 +17,17 @@
     :default "/dev/ttyUSB0"]
    ["-h" "--help" "Show this help"]])
 
-(def loop-data (atom nil))
+(def state (atom {:loop-data nil
+                  :port nil
+                  :start-time-ns nil
+                  :scheduled {}
+                  :active-gates #{}
+                  :reconcile-timer nil}))
+
+(def reconciliation-interval-ms 100)
+(def look-ahead-ms 120)
+
+(declare reconcile)
 
 (defn print-usage [summary]
   (println "Usage:")
@@ -47,7 +58,7 @@
 (defn open [port-path]
   (js/Promise.
     (fn [res err]
-      (print "Opening SIDBlaster on" port-path)
+      (println "Opening SIDBlaster on" port-path)
       (let [port (serial/SerialPort.
                    #js {:path port-path
                         :baudRate 500000
@@ -59,26 +70,193 @@
 
 (defn reload-loop-file [filename]
   (p/let [result (load-file filename)]
-    (reset! loop-data result)
+    (swap! state assoc :loop-data result)
     (js/console.log "Loop data loaded.")))
 
 (defn start-watcher [song-file]
   (watch #js [song-file]
-         (fn [event-type filename]
-           (print event-type)
-           (print "Reloading" (basename filename))
+         (fn [_event-type filename]
+           (js/console.log "Reloading" (basename filename))
            (reload-loop-file filename))))
 
-(defn start-audio-engine [_port]
-  (let [timer (NanoTimer.)
-        bpm (or (:bpm @loop-data) 120)
-        beat-ms (/ 60000 bpm)]
-    (js/console.log (str "Starting timer with BPM: " bpm " (beat: " beat-ms "ms)"))
+(defn group-events-by-time [events]
+  (reduce (fn [acc [time event]]
+            (update acc time (fnil conj []) event))
+          {}
+          (partition 2 events)))
+
+(defn compute-events-in-window [loop-data start-time-ns now-ms window-ms]
+  (when (:events loop-data)
+    (let [bpm (or (:bpm loop-data) 120)
+          quarter-note-ms (/ 60000 bpm)
+          bar-duration-ms (* quarter-note-ms 16)
+          window-end-ms (+ now-ms window-ms)
+          start-time-ms (/ (js/Number start-time-ns) 1000000)
+          elapsed-ms (- now-ms start-time-ms)
+          grouped-events (group-events-by-time (:events loop-data))]
+      (->> (for [[beat-idx event-list] grouped-events
+                 :let [event-offset-ms (* beat-idx quarter-note-ms)
+                       merged-event (apply merge event-list)
+                       start-bar (js/Math.floor (/ elapsed-ms bar-duration-ms))
+                       end-bar (js/Math.ceil (/ (+ elapsed-ms window-ms) bar-duration-ms))]]
+             (for [bar-num (range start-bar (inc end-bar))
+                   :let [absolute-time-ms (+ start-time-ms
+                                            (* bar-num bar-duration-ms)
+                                            event-offset-ms)]
+                   :when (and (>= absolute-time-ms now-ms)
+                              (< absolute-time-ms window-end-ms))]
+               {:time absolute-time-ms :event merged-event}))
+           (apply concat)
+           (filter identity)
+           (distinct)))))
+
+(defn compute-all-loop-events [loop-data start-time-ns now-ms]
+  (when (:events loop-data)
+    (let [bpm (or (:bpm loop-data) 120)
+          quarter-note-ms (/ 60000 bpm)
+          bar-duration-ms (* quarter-note-ms 16)
+          start-time-ms (/ (js/Number start-time-ns) 1000000)
+          elapsed-ms (- now-ms start-time-ms)
+          grouped-events (group-events-by-time (:events loop-data))
+          current-bar (js/Math.floor (/ elapsed-ms bar-duration-ms))
+          bars-to-compute 2]
+      (->> (for [[beat-idx event-list] grouped-events
+                 :let [event-offset-ms (* beat-idx quarter-note-ms)
+                       merged-event (apply merge event-list)]]
+             (for [bar-num (range current-bar (+ current-bar bars-to-compute))
+                   :let [absolute-time-ms (+ start-time-ms
+                                            (* bar-num bar-duration-ms)
+                                            event-offset-ms)]]
+               {:time absolute-time-ms :event merged-event}))
+           (apply concat)
+           (filter identity)
+           (distinct)))))
+
+(defn- get-osc-num [event]
+  (some->> (keys event)
+           (filter #(re-matches #"osc\.\d+\..*" (name %)))
+           first
+           name
+           (re-find #"osc\.(\d+)\..*")
+           second
+           js/Number))
+
+(defn- expand-events [events-from-loop loop-data]
+  (let [bpm (or (:bpm loop-data) 120)
+        quarter-note-ms (/ 60000 bpm)]
+    (->> events-from-loop
+         (mapcat (fn [{:keys [time event]}]
+                   (when (seq event)
+                     (let [osc-num (get-osc-num event)
+                           has-freq? (some #(re-matches #"osc\.\d+\.freq" (name %)) (keys event))
+                           has-explicit-gate? (some #(re-matches #"osc\.\d+\.gate" (name %)) (keys event))
+                           duration (or (:duration event) (when has-freq? 1))
+                           event-without-duration (dissoc event :duration)]
+                       (cond
+                         duration
+                         (let [gate-on-event (assoc event-without-duration
+                                                    (keyword (str "osc." osc-num ".gate")) 1)
+                               gate-off-time (Math/round (+ time (* duration quarter-note-ms)))
+                               gate-off-event {(keyword (str "osc." osc-num ".gate")) 0}]
+                           [{:time time :event gate-on-event :type :gate-on :osc osc-num}
+                            {:time gate-off-time :event gate-off-event :type :gate-off :osc osc-num}])
+
+                         (and has-freq? (not has-explicit-gate?))
+                         [{:time time :event (assoc event (keyword (str "osc." osc-num ".gate")) 1)
+                           :type :gate-on :osc osc-num}]
+
+                         :else
+                         [{:time time :event event :type :reg-write :osc osc-num}])))))
+         (filter identity))))
+
+(defn now []
+  (Math/round (/ (js/Number (js/process.hrtime.bigint)) 1000000)))
+
+(defn schedule-event [time-ms event-info]
+  (let [now-ms (now)
+        delay-ms (- time-ms now-ms)]
+    (when (>= delay-ms 0)
+      (let [timer (NanoTimer.)
+            osc (:osc event-info)
+            type (:type event-info)]
+        (.setTimeout timer
+                     (fn []
+                       (js/console.log (str "EVENT at " time-ms "ms:") (pr-str event-info))
+                       (cond
+                         (= type :gate-on) (swap! state update :active-gates conj osc)
+                         (= type :gate-off) (swap! state update :active-gates disj osc)))
+                     ""
+                     (str delay-ms "m"))
+        (assoc event-info :timer timer)))))
+
+(defn fire-immediate-gate-off [_port osc]
+  (js/console.log (now) "Firing immediate gate-off for osc" osc))
+
+(defn reconcile []
+  (let [now-ms (now)
+        state-val @state
+        {:keys [loop-data start-time-ns scheduled active-gates port]} state-val]
+    (when (and loop-data start-time-ns)
+      (let [events-in-window (compute-events-in-window loop-data start-time-ns now-ms look-ahead-ms)
+            expanded-window-events (expand-events events-in-window loop-data)
+            window-map (reduce (fn [acc {:keys [time type osc] :as event}]
+                                 (assoc acc [time type osc] event))
+                               {} expanded-window-events)
+            current-keys (set (keys scheduled))
+            window-keys (set (keys window-map))
+            to-add (set/difference window-keys current-keys)]
+        
+        (doseq [key to-add]
+          (let [event-info (get window-map key)
+                scheduled-event (schedule-event (:time event-info) event-info)]
+            (when scheduled-event
+              (swap! state assoc-in [:scheduled key] scheduled-event))))
+        
+        (let [all-loop-events (compute-all-loop-events loop-data start-time-ns now-ms)
+              expanded-all-events (expand-events all-loop-events loop-data)
+              all-loop-map (reduce (fn [acc {:keys [time type osc] :as event}]
+                                     (assoc acc [time type osc] event))
+                                   {} expanded-all-events)
+              all-loop-keys (set (keys all-loop-map))
+              to-remove (set/difference current-keys all-loop-keys)]
+          
+          (doseq [key to-remove]
+            (let [[_time type osc] key
+                  event-info (get scheduled key)]
+              (when-let [timer (:timer event-info)]
+                (.clearTimeout timer))
+              (swap! state update :scheduled dissoc key)
+              (when (and (= type :gate-off)
+                         (contains? active-gates osc))
+                (fire-immediate-gate-off port osc)
+                (swap! state update :active-gates disj osc)))))
+        
+        (doseq [[key {:keys [time]}] scheduled]
+          (when (< time now-ms)
+            (swap! state update :scheduled dissoc key)))))))
+
+(defn audio-data-watcher [_key _atom old-state new-state]
+  (when (and (not= (:loop-data old-state) (:loop-data new-state))
+             (:port new-state))
+    (js/console.log "Loop data changed, re-scheduling.")
+    (reconcile)))
+
+(defn start-reconciler []
+  (reconcile)
+  (let [timer (NanoTimer.)]
+    (swap! state assoc :reconcile-timer timer)
     (.setInterval timer
-                  (fn []
-                    (js/console.log "Beat!"))
-                  []
-                  (str beat-ms "m"))))
+                  reconcile
+                  ""
+                  (str reconciliation-interval-ms "m"))))
+
+(defn start-audio-engine [port]
+  (js/console.log "Audio engine starting.")
+  (swap! state assoc
+         :port port
+         :start-time-ns (js/process.hrtime.bigint))
+  (add-watch state :watcher audio-data-watcher)
+  (start-reconciler))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
@@ -105,17 +283,18 @@
         (when-not (fs/existsSync song-file)
           (println "Error: File does not exist:" song-file)
           (js/process.exit 1))
-        (print "watching:" song-file)
+        (js/console.log "Watching:" song-file)
         (start-watcher song-file)
         (p/let [port-path (:port options)
                 port (p/catch (open port-path) (fn [err] {:error err}))]
           (if (:error port)
             (do
               (js/console.error (.toString (:error port)))
-              (print "Couldn't connect to the SIDBlaster.")
+              (println "Couldn't connect to the SIDBlaster.")
               (js/process.exit 1))
-            (p/let [_ (reload-loop-file song-file)]
-              (start-audio-engine port))))))))
+            (do
+              (start-audio-engine port)
+              (reload-loop-file song-file))))))))
 
 (defn get-args [argv]
   (if *file*
