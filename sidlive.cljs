@@ -95,6 +95,11 @@
         (print-usage summary)
         (js/process.exit 0))
 
+      (empty? arguments)
+      (do
+        (print-usage summary)
+        (js/process.exit 1))
+
       :else
       (let [song-file (last arguments)]
         (when-not (fs/existsSync song-file)
