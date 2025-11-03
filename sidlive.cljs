@@ -57,6 +57,22 @@
     (when-let [base-freq (get base-frequencies note)]
       (* base-freq (js/Math.pow 2 octave)))))
 
+(defn freq->sid-value
+  "Convert frequency in Hz to 16-bit SID register value"
+  [freq-hz]
+  (let [fclk 1000000
+        sid-value (js/Math.round (* freq-hz (/ 16777216 fclk)))]
+    sid-value))
+
+(defn get-osc-registers
+  "Get the base register offset for an oscillator (1, 2, or 3)"
+  [osc-num]
+  (case osc-num
+    1 0x00
+    2 0x07
+    3 0x0E
+    nil))
+
 (declare reconcile)
 
 (defn print-usage [summary]
@@ -73,6 +89,7 @@
     (fn [resolve reject]
       (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)
             buffer (js/Buffer.from #js [write-command value])]
+        (js/console.log "Reg write:" write-command value)
         (try
           (.write port buffer
                   (fn [err]
@@ -84,6 +101,33 @@
           (catch :default e
             (js/console.error "Write exception:" e)
             (reject e)))))))
+
+(defn initialize-sid
+  "Initialize SID with basic settings for sound output"
+  [port]
+  (p/do!
+    (write-sid-register port 0x18 0x0F)
+    (write-sid-register port 0x05 0x09)
+    (write-sid-register port 0x06 0x00)))
+
+(defn write-frequency
+  "Write frequency to SID oscillator registers"
+  [port osc-num freq-hz]
+  (when-let [base-reg (get-osc-registers osc-num)]
+    (let [sid-value (freq->sid-value freq-hz)
+          freq-lo (bit-and sid-value 0xFF)
+          freq-hi (bit-and (bit-shift-right sid-value 8) 0xFF)]
+      (p/do!
+        (write-sid-register port base-reg freq-lo)
+        (write-sid-register port (inc base-reg) freq-hi)))))
+
+(defn write-gate
+  "Write gate bit to SID control register with sawtooth waveform"
+  [port osc-num gate-value]
+  (when-let [base-reg (get-osc-registers osc-num)]
+    (let [ctrl-reg (+ base-reg 0x04)
+          ctrl-value (if (= gate-value 1) 0x21 0x20)]
+      (write-sid-register port ctrl-reg ctrl-value))))
 
 (defn open [port-path]
   (js/Promise.
@@ -202,25 +246,41 @@
 (defn now []
   (Math/round (/ (js/Number (js/process.hrtime.bigint)) 1000000)))
 
-(defn schedule-event [time-ms event-info]
+(defn execute-event [port event-info]
+  (let [{:keys [event osc type]} event-info]
+    (js/console.log (str "EVENT at " (now) "ms:") (pr-str event-info))
+    (p/do!
+      (doseq [[k v] event]
+        (let [key-name (name k)]
+          (cond
+            (re-matches #"osc\.\d+\.freq" key-name)
+            (when-let [freq-hz (note->frequency v)]
+              (js/console.log "Writing frequency" freq-hz "Hz to osc" osc)
+              (write-frequency port osc freq-hz))
+            
+            (re-matches #"osc\.\d+\.gate" key-name)
+            (do
+              (js/console.log "Writing gate" v "to osc" osc)
+              (write-gate port osc v)))))
+      (cond
+        (= type :gate-on) (swap! state update :active-gates conj osc)
+        (= type :gate-off) (swap! state update :active-gates disj osc)))))
+
+(defn schedule-event [port time-ms event-info]
   (let [now-ms (now)
         delay-ms (- time-ms now-ms)]
     (when (>= delay-ms 0)
-      (let [timer (NanoTimer.)
-            osc (:osc event-info)
-            type (:type event-info)]
+      (let [timer (NanoTimer.)]
         (.setTimeout timer
                      (fn []
-                       (js/console.log (str "EVENT at " time-ms "ms:") (pr-str event-info))
-                       (cond
-                         (= type :gate-on) (swap! state update :active-gates conj osc)
-                         (= type :gate-off) (swap! state update :active-gates disj osc)))
+                       (execute-event port event-info))
                      ""
                      (str delay-ms "m"))
         (assoc event-info :timer timer)))))
 
-(defn fire-immediate-gate-off [_port osc]
-  (js/console.log (now) "Firing immediate gate-off for osc" osc))
+(defn fire-immediate-gate-off [port osc]
+  (js/console.log (now) "Firing immediate gate-off for osc" osc)
+  (write-gate port osc 0))
 
 (defn reconcile []
   (let [now-ms (now)
@@ -238,7 +298,7 @@
         
         (doseq [key to-add]
           (let [event-info (get window-map key)
-                scheduled-event (schedule-event (:time event-info) event-info)]
+                scheduled-event (schedule-event port (:time event-info) event-info)]
             (when scheduled-event
               (swap! state assoc-in [:scheduled key] scheduled-event))))
         
@@ -282,11 +342,13 @@
 
 (defn start-audio-engine [port]
   (js/console.log "Audio engine starting.")
-  (swap! state assoc
-         :port port
-         :start-time-ns (js/process.hrtime.bigint))
-  (add-watch state :watcher audio-data-watcher)
-  (start-reconciler))
+  (p/do!
+    (initialize-sid port)
+    (swap! state assoc
+           :port port
+           :start-time-ns (js/process.hrtime.bigint))
+    (add-watch state :watcher audio-data-watcher)
+    (start-reconciler)))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
