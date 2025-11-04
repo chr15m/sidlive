@@ -464,7 +464,21 @@
     (.on js/process "SIGINT" #(exit-handler "SIGINT"))
     (.on js/process "SIGTERM" #(exit-handler "SIGTERM"))
     (.on js/process "exit" (fn [code]
-                             (js/console.log "Process exiting with code" code)))))
+                             (js/console.log "Process exiting with code" code)))
+    (.on js/process "uncaughtException"
+         (fn [error]
+           (js/console.error "Uncaught exception:" error)
+           (when-let [port (:port @state)]
+             (p/let [_ (silence-sid port)]
+               (js/console.log "SID silenced after error.")
+               (js/process.exit 1)))))
+    (.on js/process "unhandledRejection"
+         (fn [reason _promise]
+           (js/console.error "Unhandled promise rejection:" reason)
+           (when-let [port (:port @state)]
+             (p/let [_ (silence-sid port)]
+               (js/console.log "SID silenced after promise rejection.")
+               (js/process.exit 1)))))))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
