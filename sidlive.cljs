@@ -126,6 +126,17 @@
             (js/console.error "Write exception:" e)
             (reject e)))))))
 
+(defn silence-sid
+  "Write zeros to all SID registers to silence it"
+  [port]
+  (js/console.log "Silencing SID...")
+  (p/do!
+    (p/loop [reg 0]
+      (when (< reg 0x19)
+        (p/let [_ (write-sid-register port reg 0x00)]
+          (p/recur (inc reg)))))
+    (js/console.log "SID silenced.")))
+
 (defn update-register
   "Update a register by OR'ing new bits with current value, optionally clearing bits with mask"
   [port register new-bits clear-mask]
@@ -365,11 +376,7 @@
       (update-register port ctrl-reg 0x00 SID_GATE))))
 
 (defn has-gate-on-at-time? [scheduled time osc]
-  (some (fn [[[sched-time sched-type sched-osc] _]]
-          (and (= sched-time time)
-               (= sched-type :gate-on)
-               (= sched-osc osc)))
-        scheduled))
+  (contains? scheduled [time :gate-on osc]))
 
 (defn reconcile []
   (let [now-ms (now)
@@ -447,6 +454,18 @@
     (add-watch state :watcher audio-data-watcher)
     (start-reconciler)))
 
+(defn setup-exit-handler []
+  (let [exit-handler (fn [signal]
+                       (js/console.log "Received" signal "- cleaning up...")
+                       (when-let [port (:port @state)]
+                         (p/let [_ (silence-sid port)]
+                           (js/console.log "Cleanup complete.")
+                           (js/process.exit 0))))]
+    (.on js/process "SIGINT" #(exit-handler "SIGINT"))
+    (.on js/process "SIGTERM" #(exit-handler "SIGTERM"))
+    (.on js/process "exit" (fn [code]
+                             (js/console.log "Process exiting with code" code)))))
+
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
     (cond
@@ -472,6 +491,7 @@
         (when-not (fs/existsSync song-file)
           (println "Error: File does not exist:" song-file)
           (js/process.exit 1))
+        (setup-exit-handler)
         (js/console.log "Watching:" song-file)
         (start-watcher song-file)
         (p/let [port-path (:port options)
