@@ -19,12 +19,34 @@
     :default "/dev/ttyUSB0"]
    ["-h" "--help" "Show this help"]])
 
+(def SID_GATE 0x01)
+(def SID_SYNC 0x02)
+(def SID_RING_MOD 0x04)
+(def SID_TEST 0x08)
+(def SID_TRIANGLE 0x10)
+(def SID_SAWTOOTH 0x20)
+(def SID_PULSE 0x40)
+(def SID_NOISE 0x80)
+
+(def SID_FILTER_LP 0x10)
+(def SID_FILTER_BP 0x20)
+(def SID_FILTER_HP 0x40)
+(def SID_3_OFF 0x80)
+(def SID_VOLUME_MASK 0x0F)
+
+(def initial-registers
+  {0x04 SID_SAWTOOTH
+   0x0B SID_SAWTOOTH
+   0x12 SID_SAWTOOTH
+   0x18 (bit-or SID_3_OFF 0x0F)})
+
 (def state (atom {:loop-data nil
                   :port nil
                   :start-time-ms nil
                   :scheduled {}
                   :active-gates #{}
-                  :reconcile-timer nil}))
+                  :reconcile-timer nil
+                  :registers initial-registers}))
 
 (def reconciliation-interval-ms 100)
 (def look-ahead-ms 120)
@@ -91,7 +113,7 @@
     (fn [resolve reject]
       (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)
             buffer (js/Buffer.from #js [write-command value])]
-        (js/console.log "Reg write:" write-command value)
+        (js/console.log "Reg write:" (str "0x" (.toString register 16)) "=" (str "0x" (.toString value 16)))
         (try
           (.write port buffer
                   (fn [err]
@@ -104,11 +126,24 @@
             (js/console.error "Write exception:" e)
             (reject e)))))))
 
+(defn update-register
+  "Update a register by OR'ing new bits with current value, optionally clearing bits with mask"
+  [port register new-bits clear-mask]
+  (let [current-value (get-in @state [:registers register] 0x00)
+        cleared-value (if clear-mask
+                        (bit-and current-value (bit-not clear-mask))
+                        current-value)
+        updated-value (bit-or cleared-value new-bits)]
+    (when (not= current-value updated-value)
+      (swap! state assoc-in [:registers register] updated-value)
+      (write-sid-register port register updated-value))))
+
 (defn initialize-sid
   "Initialize SID with basic settings for sound output"
   [port]
   (p/do!
-    (write-sid-register port 0x18 0x0F)
+    (doseq [[register value] initial-registers]
+      (write-sid-register port register value))
     (write-sid-register port 0x05 0x00)
     (write-sid-register port 0x06 0xF0)
     (write-sid-register port 0x0C 0x00)
@@ -132,22 +167,6 @@
       (p/do!
         (write-sid-register port base-reg freq-lo)
         (write-sid-register port (inc base-reg) freq-hi)))))
-
-(defn write-waveform
-  "Write waveform bits to SID control register"
-  [port osc-num wave-bits gate-value]
-  (when-let [base-reg (get-osc-registers osc-num)]
-    (let [ctrl-reg (+ base-reg 0x04)
-          ctrl-value (bit-or wave-bits (if (= gate-value 1) 0x01 0x00))]
-      (write-sid-register port ctrl-reg ctrl-value))))
-
-(defn write-gate
-  "Write gate bit to SID control register with sawtooth waveform"
-  [port osc-num gate-value]
-  (when-let [base-reg (get-osc-registers osc-num)]
-    (let [ctrl-reg (+ base-reg 0x04)
-          ctrl-value (if (= gate-value 1) 0x21 0x20)]
-      (write-sid-register port ctrl-reg ctrl-value))))
 
 (defn open [port-path]
   (js/Promise.
@@ -235,14 +254,12 @@
        distinct))
 
 (defn- get-waveform-bits [event osc-num]
-  (let [prefix (str "osc." osc-num ".wave.")
-        bits 
-        (bit-or
-          (if (get event (keyword (str prefix "tri"))) 0x10 0)
-          (if (get event (keyword (str prefix "saw"))) 0x20 0)
-          (if (get event (keyword (str prefix "sqr"))) 0x40 0)
-          (if (get event (keyword (str prefix "noise"))) 0x80 0))]
-    (if (zero? bits) 0x20 bits)))
+  (let [prefix (str "osc." osc-num ".wave.")]
+    (bit-or
+      (if (get event (keyword (str prefix "tri"))) SID_TRIANGLE 0)
+      (if (get event (keyword (str prefix "saw"))) SID_SAWTOOTH 0)
+      (if (get event (keyword (str prefix "sqr"))) SID_PULSE 0)
+      (if (get event (keyword (str prefix "noise"))) SID_NOISE 0))))
 
 (defn- expand-events [events-from-loop loop-data]
   (let [bpm (or (:bpm loop-data) 120)
@@ -255,9 +272,10 @@
                          (fn [osc-num]
                            (let [freq-key (keyword (str "osc." osc-num ".freq"))
                                  gate-key (keyword (str "osc." osc-num ".gate"))
+                                 duration-key (keyword (str "osc." osc-num ".duration"))
                                  has-freq? (contains? event freq-key)
                                  has-explicit-gate? (contains? event gate-key)
-                                 duration (or (:duration event) (when has-freq? 1))
+                                 duration (or (get event duration-key) (when has-freq? 1))
                                  wave-bits (get-waveform-bits event osc-num)
                                  event-for-osc (select-keys event
                                                             (concat
@@ -291,9 +309,11 @@
     (p/do!
       (let [sorted-keys (sort-by
                           (fn [k]
-                            (if (re-matches #"osc\.\d+\.gate" (name k))
-                              1
-                              0))
+                            (cond
+                              (re-matches #"osc\.\d+\.freq" (name k)) 0
+                              (re-matches #"osc\.\d+\.wave\..*" (name k)) 1
+                              (re-matches #"osc\.\d+\.gate" (name k)) 2
+                              :else 3))
                           (keys event))]
         (p/loop [ks sorted-keys]
           (when (seq ks)
@@ -306,10 +326,21 @@
                           (js/console.log "Writing frequency" freq-hz "Hz to osc" osc)
                           (write-frequency port osc freq-hz))
                         
+                        (re-matches #"osc\.\d+\.wave\..*" key-name)
+                        (when (and wave-bits (> wave-bits 0))
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [ctrl-reg (+ base-reg 0x04)
+                                  waveform-mask (bit-or SID_TRIANGLE SID_SAWTOOTH SID_PULSE SID_NOISE)]
+                              (js/console.log "Writing waveform bits" (str "0x" (.toString wave-bits 16)) "to osc" osc)
+                              (update-register port ctrl-reg wave-bits waveform-mask))))
+                        
                         (re-matches #"osc\.\d+\.gate" key-name)
-                        (do
-                          (js/console.log "Writing gate" v "with waveform bits" wave-bits "to osc" osc)
-                          (write-waveform port osc wave-bits v)))]
+                        (when-let [base-reg (get-osc-registers osc)]
+                          (let [ctrl-reg (+ base-reg 0x04)]
+                            (js/console.log "Writing gate" v "to osc" osc)
+                            (if (= v 1)
+                              (update-register port ctrl-reg SID_GATE nil)
+                              (update-register port ctrl-reg 0x00 SID_GATE)))))]
               (p/recur (rest ks))))))
       (cond
         (= type :gate-on) (swap! state update :active-gates conj osc)
@@ -329,7 +360,16 @@
 
 (defn fire-immediate-gate-off [port osc]
   (js/console.log (now) "Firing immediate gate-off for osc" osc)
-  (write-waveform port osc 0 0))
+  (when-let [base-reg (get-osc-registers osc)]
+    (let [ctrl-reg (+ base-reg 0x04)]
+      (update-register port ctrl-reg 0x00 SID_GATE))))
+
+(defn has-gate-on-at-time? [scheduled time osc]
+  (some (fn [[[sched-time sched-type sched-osc] _]]
+          (and (= sched-time time)
+               (= sched-type :gate-on)
+               (= sched-osc osc)))
+        scheduled))
 
 (defn reconcile []
   (let [now-ms (now)
@@ -352,10 +392,14 @@
                 to-add (set/difference window-keys current-keys)]
             
             (doseq [key to-add]
-              (let [event-info (get window-map key)
-                    scheduled-event (schedule-event port now-ms (:time event-info) event-info)]
-                (when scheduled-event
-                  (swap! state assoc-in [:scheduled key] scheduled-event))))
+              (let [[time type osc] key
+                    event-info (get window-map key)]
+                (if (and (= type :gate-off)
+                         (has-gate-on-at-time? window-map time osc))
+                  (js/console.log "SKIP gate-off at" time "for osc" osc "- gate-on at same time")
+                  (let [scheduled-event (schedule-event port now-ms time event-info)]
+                    (when scheduled-event
+                      (swap! state assoc-in [:scheduled key] scheduled-event))))))
             
             (let [all-loop-events (compute-all-loop-events loop-data start-time-ms now-ms)
                   expanded-all-events (expand-events all-loop-events loop-data)
