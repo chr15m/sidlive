@@ -38,7 +38,7 @@
   {0x04 SID_SAWTOOTH
    0x0B SID_SAWTOOTH
    0x12 SID_SAWTOOTH
-   0x18 (bit-or SID_3_OFF 0x0F)})
+   0x18 (bit-or SID_3_OFF 0x0F)}) ; Register 0x18 is MODE_VOL
 
 (def state (atom {:loop-data nil
                   :port nil
@@ -46,7 +46,8 @@
                   :scheduled {}
                   :active-gates #{}
                   :reconcile-timer nil
-                  :registers initial-registers}))
+                  :registers initial-registers
+                  :last-error nil}))
 
 (def reconciliation-interval-ms 100)
 (def look-ahead-ms 120)
@@ -113,7 +114,8 @@
     (fn [resolve reject]
       (let [write-command (bit-or 0xC0 (bit-shift-left 1 5) register)
             buffer (js/Buffer.from #js [write-command value])]
-        (js/console.log "Reg write:" (str "0x" (.toString register 16)) "=" (str "0x" (.toString value 16)))
+        #_ (js/console.log "Reg write:" (str "0x" (.toString register 16))
+                        "=" (str "0x" (.toString value 16)))
         (try
           (.write port buffer
                   (fn [err]
@@ -155,16 +157,22 @@
   (p/do!
     (doseq [[register value] initial-registers]
       (write-sid-register port register value))
+    ;; Voice 1 envelope: instant attack (0), full decay (F)
     (write-sid-register port 0x05 0x00)
     (write-sid-register port 0x06 0xF0)
+    ;; Voice 2 envelope: instant attack (0), full decay (F)
     (write-sid-register port 0x0C 0x00)
     (write-sid-register port 0x0D 0xF0)
+    ;; Voice 3 envelope: instant attack (0), full decay (F)
     (write-sid-register port 0x13 0x00)
     (write-sid-register port 0x14 0xF0)
+    ;; Voice 1 pulse width: 50% duty cycle (0x0800)
     (write-sid-register port 0x02 0x00)
     (write-sid-register port 0x03 0x08)
+    ;; Voice 2 pulse width: 50% duty cycle (0x0800)
     (write-sid-register port 0x09 0x00)
     (write-sid-register port 0x0A 0x08)
+    ;; Voice 3 pulse width: 50% duty cycle (0x0800)
     (write-sid-register port 0x10 0x00)
     (write-sid-register port 0x11 0x08)))
 
@@ -192,22 +200,135 @@
                    err)]
         (.on port "open" #(res port))))))
 
-(defn reload-loop-file [filename]
-  (p/let [result (load-file filename)]
-    (swap! state assoc :loop-data result)
-    (js/console.log "Loop data loaded.")))
+(defn validate-event-pair
+  "Validate that an event pair is [number map]"
+  [pair idx]
+  (cond
+    (not (or (vector? pair) (seq? pair)))
+    {:valid false
+     :error (str "Event at index " idx " is not a vector: " (pr-str pair))
+     :suggestion "Events should be pairs like [0 {:osc.1.freq :A4}]"}
+    
+    (not= (count pair) 2)
+    {:valid false
+     :error (str "Event at index " idx " has " (count pair) " elements, expected 2: " (pr-str pair))
+     :suggestion "Events should be pairs like [0 {:osc.1.freq :A4}]"}
+    
+    (not (number? (first pair)))
+    {:valid false
+     :error (str "Event time at index " idx " is not a number: " (pr-str (first pair)))
+     :suggestion "Event times should be numbers representing beats, like [0 {...}] or [1.5 {...}]"}
+    
+    (not (map? (second pair)))
+    {:valid false
+     :error (str "Event data at index " idx " is not a map: " (pr-str (second pair)))
+     :suggestion "Event data should be a map like {:osc.1.freq :A4 :osc.1.gate 1}"}
+    
+    :else
+    {:valid true}))
+
+(defn validate-events-structure
+  "Validate the structure of events array, returning detailed error info"
+  [events]
+  (cond
+    (not (or (vector? events) (seq? events)))
+    {:valid false
+     :error (str "Events is not a vector or sequence: " (type events))
+     :suggestion "Events should be a vector like [0 {...} 1 {...}]"}
+    
+    (not (even? (count events)))
+    {:valid false
+     :error (str "Events has odd number of elements (" (count events) "), expected even number")
+     :suggestion "Events should be pairs: [time1 event1 time2 event2 ...]"
+     :received (str "First few elements: " (pr-str (take 6 events)))}
+    
+    :else
+    (let [pairs (partition 2 events)
+          validations (map-indexed (fn [idx pair]
+                                     (assoc (validate-event-pair pair idx)
+                                            :index idx
+                                            :pair pair))
+                                   pairs)
+          first-error (first (filter #(not (:valid %)) validations))]
+      (if first-error
+        (dissoc first-error :valid :index :pair)
+        {:valid true}))))
+
+(defn validate-loop-data [data]
+  (cond
+    (not (map? data))
+    {:valid false
+     :error (str "Loop data is not a map: " (type data))
+     :suggestion "Loop data should be a map like {:bpm 120 :events [...]}"}
+    
+    (not (contains? data :events))
+    {:valid false
+     :error "Loop data missing :events key"
+     :suggestion "Loop data should contain {:events [0 {...} 1 {...} ...]}"}
+    
+    :else
+    (let [events-validation (validate-events-structure (:events data))]
+      (if (:valid events-validation)
+        {:valid true}
+        events-validation))))
+
+(defn reload-loop-file [filename initial?]
+  (p/let [result (p/catch
+                   (load-file filename)
+                   (fn [err]
+                     (js/console.error "Error loading file:" filename)
+                     (js/console.error (.toString err))
+                     (if initial?
+                       (js/console.error "Cannot start without valid loop data.")
+                       (js/console.error "Keeping previous loop data."))
+                     ::error))]
+    (cond
+      (= result ::error)
+      (if initial?
+        (do
+          (js/console.log "Initial file load failed.")
+          ::error)
+        (js/console.log "File reload failed, using previous data."))
+      
+      :else
+      (let [validation (validate-loop-data result)]
+        (if (:valid validation)
+          (do
+            (swap! state assoc :loop-data result :last-error nil)
+            (js/console.log "Loop data loaded successfully.")
+            result)
+          (do
+            (js/console.error "\n=== ERROR IN LOOP DATA ===")
+            (js/console.error "File:" filename)
+            (js/console.error "Error:" (:error validation))
+            (when (:suggestion validation)
+              (js/console.error "Suggestion:" (:suggestion validation)))
+            (when (:received validation)
+              (js/console.error (:received validation)))
+            (js/console.error "==========================\n")
+            (swap! state assoc :last-error validation)
+            (if initial?
+              (do
+                (js/console.log "Cannot start without valid loop data.")
+                ::error)
+              (js/console.log "Keeping previous loop data and continuing to play."))))))))
 
 (defn start-watcher [song-file]
   (watch #js [song-file]
          (fn [_event-type filename]
            (js/console.log "Reloading" (basename filename))
-           (reload-loop-file filename))))
+           (p/catch
+             (reload-loop-file filename false)
+             (fn [err]
+               (js/console.error "Error in file watcher:" err))))))
 
 (defn group-events-by-time [events]
   (reduce (fn [acc [time event]]
             (let [updated (update acc time (fnil conj []) event)]
-              (when (> (count (get updated time)) 1)
-                (js/console.log "MERGING" (count (get updated time)) "events at beat" time ":" (pr-str (get updated time))))
+              #_ (when (> (count (get updated time)) 1)
+                   (js/console.log "MERGING" (count (get updated time))
+                                   "events at beat" time ":"
+                                   (pr-str (get updated time))))
               updated))
           {}
           (partition 2 events)))
@@ -293,7 +414,12 @@
                                                               [freq-key gate-key]
                                                               (for [wave ["tri" "saw" "sqr" "noise"]]
                                                                 (keyword (str "osc." osc-num ".wave." wave)))))]
-                             (js/console.log "EXPAND for osc" osc-num "at time" time ":" (pr-str event-for-osc) "duration:" duration "has-freq?" has-freq? "has-explicit-gate?" has-explicit-gate? "wave-bits:" wave-bits)
+                             #_ (js/console.log "EXPAND for osc" osc-num
+                                             "at time" time ":" (pr-str event-for-osc)
+                                             "duration:" duration
+                                             "has-freq?" has-freq?
+                                             "has-explicit-gate?" has-explicit-gate?
+                                             "wave-bits:" wave-bits)
                              (cond
                                duration
                                (let [gate-on-event (assoc event-for-osc gate-key 1)
@@ -316,7 +442,7 @@
 
 (defn execute-event [port event-info]
   (let [{:keys [event osc type wave-bits]} event-info]
-    (js/console.log (str "EVENT at " (now) "ms:") (pr-str event-info))
+    #_ (js/console.log (str "EVENT at " (now) "ms:") (pr-str event-info))
     (p/do!
       (let [sorted-keys (sort-by
                           (fn [k]
@@ -334,21 +460,26 @@
                     _ (cond
                         (re-matches #"osc\.\d+\.freq" key-name)
                         (when-let [freq-hz (note->frequency v)]
-                          (js/console.log "Writing frequency" freq-hz "Hz to osc" osc)
+                          #_
+                          (js/console.log "Writing frequency" freq-hz
+                                          "Hz to osc" osc)
                           (write-frequency port osc freq-hz))
-                        
+
                         (re-matches #"osc\.\d+\.wave\..*" key-name)
                         (when (and wave-bits (> wave-bits 0))
                           (when-let [base-reg (get-osc-registers osc)]
                             (let [ctrl-reg (+ base-reg 0x04)
                                   waveform-mask (bit-or SID_TRIANGLE SID_SAWTOOTH SID_PULSE SID_NOISE)]
-                              (js/console.log "Writing waveform bits" (str "0x" (.toString wave-bits 16)) "to osc" osc)
+                              #_
+                              (js/console.log "Writing waveform bits"
+                                              (str "0x" (.toString wave-bits 16))
+                                              "to osc" osc)
                               (update-register port ctrl-reg wave-bits waveform-mask))))
-                        
+
                         (re-matches #"osc\.\d+\.gate" key-name)
                         (when-let [base-reg (get-osc-registers osc)]
                           (let [ctrl-reg (+ base-reg 0x04)]
-                            (js/console.log "Writing gate" v "to osc" osc)
+                            ; (js/console.log "Writing gate" v "to osc" osc)
                             (if (= v 1)
                               (update-register port ctrl-reg SID_GATE nil)
                               (update-register port ctrl-reg 0x00 SID_GATE)))))]
@@ -359,7 +490,10 @@
 
 (defn schedule-event [port now-ms time-ms event-info]
   (let [delay-ms (- time-ms now-ms)]
-    (js/console.log "SCHEDULE: now=" now-ms "event-time=" time-ms "delay=" delay-ms "event=" (pr-str event-info))
+    #_ (js/console.log "SCHEDULE: now=" now-ms
+                       "event-time=" time-ms
+                       "delay=" delay-ms
+                       "event=" (pr-str event-info))
     (when (>= delay-ms 0)
       (let [timer (NanoTimer.)]
         (.setTimeout timer
@@ -379,25 +513,30 @@
   (contains? scheduled [time :gate-on osc]))
 
 (defn reconcile []
-  (let [now-ms (now)
-        state-val @state
-        {:keys [loop-data start-time-ms]} state-val]
-    (when (and loop-data (nil? start-time-ms))
-      (js/console.log "Setting start-time-ms to" now-ms)
-      (swap! state assoc :start-time-ms now-ms))
-    (let [state-val @state
-          {:keys [loop-data start-time-ms scheduled active-gates port]} state-val]
-      (when (and loop-data start-time-ms)
-        (let [events-in-window (compute-events-in-window loop-data start-time-ms now-ms look-ahead-ms)
-              expanded-window-events (expand-events events-in-window loop-data)]
-          (js/console.log "First events after start:" (pr-str (take 5 expanded-window-events)))
-          (let [window-map (reduce (fn [acc {:keys [time type osc] :as event}]
+  (try
+    (let [now-ms (now)
+          state-val @state
+          {:keys [loop-data start-time-ms last-error]} state-val]
+      (when last-error
+        (js/console.log "Continuing with previous loop data due to error in new file."))
+      (when (and loop-data (nil? start-time-ms))
+        (js/console.log "Setting start-time-ms to" now-ms)
+        (swap! state assoc :start-time-ms now-ms))
+      (let [state-val @state
+            {:keys [loop-data start-time-ms scheduled active-gates port]} state-val]
+        (when (and loop-data start-time-ms)
+          (let [events-in-window (compute-events-in-window loop-data start-time-ms now-ms look-ahead-ms)
+                expanded-window-events (expand-events events-in-window loop-data)
+                #_#_
+                _ (js/console.log "First events after start:"
+                                       (pr-str (take 5 expanded-window-events)))
+                window-map (reduce (fn [acc {:keys [time type osc] :as event}]
                                      (assoc acc [time type osc] event))
                                    {} expanded-window-events)
                 current-keys (set (keys scheduled))
                 window-keys (set (keys window-map))
                 to-add (set/difference window-keys current-keys)]
-            
+
             (doseq [key to-add]
               (let [[time type osc] key
                     event-info (get window-map key)]
@@ -407,7 +546,7 @@
                   (let [scheduled-event (schedule-event port now-ms time event-info)]
                     (when scheduled-event
                       (swap! state assoc-in [:scheduled key] scheduled-event))))))
-            
+
             (let [all-loop-events (compute-all-loop-events loop-data start-time-ms now-ms)
                   expanded-all-events (expand-events all-loop-events loop-data)
                   all-loop-map (reduce (fn [acc {:keys [time type osc] :as event}]
@@ -415,7 +554,7 @@
                                        {} expanded-all-events)
                   all-loop-keys (set (keys all-loop-map))
                   to-remove (set/difference current-keys all-loop-keys)]
-              
+
               (doseq [key to-remove]
                 (let [[_time type osc] key
                       event-info (get scheduled key)]
@@ -426,10 +565,12 @@
                              (contains? active-gates osc))
                     (fire-immediate-gate-off port osc)
                     (swap! state update :active-gates disj osc)))))
-            
+
             (doseq [[key {:keys [time]}] scheduled]
               (when (< time now-ms)
-                (swap! state update :scheduled dissoc key)))))))))
+                (swap! state update :scheduled dissoc key)))))))
+    (catch :default e
+      (js/console.error "Error in reconcile (will continue):" (.toString e)))))
 
 (defn audio-data-watcher [_key _atom old-state new-state]
   (when (and (not= (:loop-data old-state) (:loop-data new-state))
@@ -467,18 +608,13 @@
                              (js/console.log "Process exiting with code" code)))
     (.on js/process "uncaughtException"
          (fn [error]
-           (js/console.error "Uncaught exception:" error)
-           (when-let [port (:port @state)]
-             (p/let [_ (silence-sid port)]
-               (js/console.log "SID silenced after error.")
-               (js/process.exit 1)))))
+           (js/console.error "Uncaught exception:" (.toString error))
+           (js/console.error "Stack:" (.-stack error))
+           (js/console.error "This may be a bug in sidlive. Please report it if the error persists.")))
     (.on js/process "unhandledRejection"
          (fn [reason _promise]
            (js/console.error "Unhandled promise rejection:" reason)
-           (when-let [port (:port @state)]
-             (p/let [_ (silence-sid port)]
-               (js/console.log "SID silenced after promise rejection.")
-               (js/process.exit 1)))))))
+           (js/console.error "This may be a bug in sidlive. Please report it if the error persists.")))))
 
 (defn main [& args]
   (let [{:keys [options arguments errors summary]} (cli/parse-opts args cli-options)]
@@ -515,8 +651,13 @@
               (js/console.error (.toString (:error port)))
               (println "Couldn't connect to the SIDBlaster.")
               (js/process.exit 1))
-            (p/let [_ (start-audio-engine port)]
-              (reload-loop-file song-file))))))))
+            (p/let [_ (start-audio-engine port)
+                    load-result (reload-loop-file song-file true)]
+              (if (= load-result ::error)
+                (do
+                  (js/console.error "Failed to load initial song file. Exiting.")
+                  (js/process.exit 1))
+                (js/console.log "sidlive running. Press Ctrl+C to exit.")))))))))
 
 (defn get-args [argv]
   (if *file*
