@@ -428,15 +428,18 @@
                                                 gate-key (keyword (str "osc." osc-num ".gate"))
                                                 duration-key (keyword (str "osc." osc-num ".duration"))
                                                 has-freq? (contains? event freq-key)
-                                                has-explicit-gate? (contains? event gate-key)
+                                                #_#_ has-explicit-gate? (contains? event gate-key)
                                                 duration (or (get event duration-key) (when has-freq? 1))
                                                 wave-bits (get-waveform-bits event osc-num)
-                                                event-for-osc (select-keys event
-                                                                           (concat
-                                                                             [freq-key gate-key]
-                                                                             (for [wave ["tri" "saw" "sqr" "noise"]]
-                                                                               (keyword (str "osc." osc-num ".wave." wave)))
-                                                                             [(keyword (str "osc." osc-num ".pulse-width"))]))]
+                                                event-for-osc (let [adsr-keys (for [param ["attack" "decay" "sustain" "release"]]
+                                                                                (keyword (str "osc." osc-num "." param)))]
+                                                                (select-keys event
+                                                                             (concat
+                                                                               [freq-key gate-key]
+                                                                               (for [wave ["tri" "saw" "sqr" "noise"]]
+                                                                                 (keyword (str "osc." osc-num ".wave." wave)))
+                                                                               [(keyword (str "osc." osc-num ".pulse-width"))]
+                                                                               adsr-keys)))]
                                             #_ (js/console.log "EXPAND for osc" osc-num
                                                             "at time" time ":" (pr-str event-for-osc)
                                                             "duration:" duration
@@ -451,7 +454,7 @@
                                                 [{:time time :event gate-on-event :type :gate-on :osc osc-num :wave-bits wave-bits}
                                                  {:time gate-off-time :event gate-off-event :type :gate-off :osc osc-num :wave-bits wave-bits}])
 
-                                              (and has-freq? (not has-explicit-gate?))
+                                              has-freq?
                                               [{:time time :event (assoc event-for-osc gate-key 1)
                                                 :type :gate-on :osc osc-num :wave-bits wave-bits}]
 
@@ -517,12 +520,14 @@
       (p/do!
         (let [sorted-keys (sort-by
                             (fn [k]
-                              (cond
-                                (re-matches #"osc\.\d+\.freq" (name k)) 0
-                                (re-matches #"osc\.\d+\.pulse-width" (name k)) 1
-                                (re-matches #"osc\.\d+\.wave\..*" (name k)) 2
-                                (re-matches #"osc\.\d+\.gate" (name k)) 3
-                                :else 4))
+                              (let [key-name (name k)]
+                                (cond
+                                  (re-matches #"osc\.\d+\.(attack|decay|sustain|release)" key-name) 0
+                                  (re-matches #"osc\.\d+\.freq" key-name) 1
+                                  (re-matches #"osc\.\d+\.pulse-width" key-name) 2
+                                  (re-matches #"osc\.\d+\.wave\..*" key-name) 3
+                                  (re-matches #"osc\.\d+\.gate" key-name) 4
+                                  :else 5)))
                             (keys event))]
           (p/loop [ks sorted-keys]
             (when (seq ks)
@@ -557,7 +562,33 @@
                             (let [ctrl-reg (+ base-reg 0x04)]
                               (if (= v 1)
                                 (update-register port ctrl-reg SID_GATE nil)
-                                (update-register port ctrl-reg 0x00 SID_GATE)))))]
+                                (update-register port ctrl-reg 0x00 SID_GATE))))
+
+                          (re-matches #"osc\.\d+\.attack" key-name)
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [ad-reg (+ base-reg 0x05)
+                                  attack-val (js/Math.min 15 (js/Math.max 0 v))
+                                  attack-bits (bit-shift-left attack-val 4)]
+                              (update-register port ad-reg attack-bits 0xF0)))
+
+                          (re-matches #"osc\.\d+\.decay" key-name)
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [ad-reg (+ base-reg 0x05)
+                                  decay-val (js/Math.min 15 (js/Math.max 0 v))]
+                              (update-register port ad-reg decay-val 0x0F)))
+
+                          (re-matches #"osc\.\d+\.sustain" key-name)
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [sr-reg (+ base-reg 0x06)
+                                  sustain-val (js/Math.min 15 (js/Math.max 0 v))
+                                  sustain-bits (bit-shift-left sustain-val 4)]
+                              (update-register port sr-reg sustain-bits 0xF0)))
+
+                          (re-matches #"osc\.\d+\.release" key-name)
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [sr-reg (+ base-reg 0x06)
+                                  release-val (js/Math.min 15 (js/Math.max 0 v))]
+                              (update-register port sr-reg release-val 0x0F))))]
                 (p/recur (rest ks))))))
         (cond
           (= type :gate-on) (swap! state update :active-gates conj osc)
