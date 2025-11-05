@@ -38,7 +38,7 @@
   {0x04 SID_SAWTOOTH
    0x0B SID_SAWTOOTH
    0x12 SID_SAWTOOTH
-   0x18 (bit-or SID_3_OFF 0x0F)}) ; Register 0x18 is MODE_VOL
+   0x18 (bit-or SID_3_OFF 0x01)}) ; Register 0x18 is MODE_VOL
 
 (def state (atom {:loop-data nil
                   :port nil
@@ -88,6 +88,14 @@
   (let [fclk 1000000
         sid-value (js/Math.round (* freq-hz (/ 16777216 fclk)))]
     sid-value))
+
+(defn filter-freq->sid-value
+  "Convert filter frequency in Hz to 11-bit SID value (30-12000Hz)"
+  [freq-hz]
+  (let [min-freq 30
+        max-freq 12000
+        clamped-freq (js/Math.max min-freq (js/Math.min max-freq freq-hz))]
+    (js/Math.round (* (/ (- clamped-freq min-freq) (- max-freq min-freq)) 2047))))
 
 (defn get-osc-registers
   "Get the base register offset for an oscillator (1, 2, or 3)"
@@ -393,48 +401,59 @@
       (if (get event (keyword (str prefix "sqr"))) SID_PULSE 0)
       (if (get event (keyword (str prefix "noise"))) SID_NOISE 0))))
 
+(defn- get-filter-keys [event]
+  (->> (keys event)
+       (filter #(re-matches #"filter\..*" (name %)))))
+
 (defn- expand-events [events-from-loop loop-data]
   (let [bpm (or (:bpm loop-data) 120)
         quarter-note-ms (/ 60000 bpm)]
     (->> events-from-loop
          (mapcat (fn [{:keys [time event]}]
                    (when (seq event)
-                     (let [osc-nums (get-all-osc-nums event)]
-                       (mapcat
-                         (fn [osc-num]
-                           (let [freq-key (keyword (str "osc." osc-num ".freq"))
-                                 gate-key (keyword (str "osc." osc-num ".gate"))
-                                 duration-key (keyword (str "osc." osc-num ".duration"))
-                                 has-freq? (contains? event freq-key)
-                                 has-explicit-gate? (contains? event gate-key)
-                                 duration (or (get event duration-key) (when has-freq? 1))
-                                 wave-bits (get-waveform-bits event osc-num)
-                                 event-for-osc (select-keys event
-                                                            (concat
-                                                              [freq-key gate-key]
-                                                              (for [wave ["tri" "saw" "sqr" "noise"]]
-                                                                (keyword (str "osc." osc-num ".wave." wave)))))]
-                             #_ (js/console.log "EXPAND for osc" osc-num
-                                             "at time" time ":" (pr-str event-for-osc)
-                                             "duration:" duration
-                                             "has-freq?" has-freq?
-                                             "has-explicit-gate?" has-explicit-gate?
-                                             "wave-bits:" wave-bits)
-                             (cond
-                               duration
-                               (let [gate-on-event (assoc event-for-osc gate-key 1)
-                                     gate-off-time (Math/round (+ time (* duration quarter-note-ms)))
-                                     gate-off-event {gate-key 0}]
-                                 [{:time time :event gate-on-event :type :gate-on :osc osc-num :wave-bits wave-bits}
-                                  {:time gate-off-time :event gate-off-event :type :gate-off :osc osc-num :wave-bits wave-bits}])
+                     (let [osc-nums (get-all-osc-nums event)
+                           filter-keys (get-filter-keys event)
+                           osc-events (mapcat
+                                        (fn [osc-num]
+                                          (let [freq-key (keyword (str "osc." osc-num ".freq"))
+                                                gate-key (keyword (str "osc." osc-num ".gate"))
+                                                duration-key (keyword (str "osc." osc-num ".duration"))
+                                                has-freq? (contains? event freq-key)
+                                                has-explicit-gate? (contains? event gate-key)
+                                                duration (or (get event duration-key) (when has-freq? 1))
+                                                wave-bits (get-waveform-bits event osc-num)
+                                                event-for-osc (select-keys event
+                                                                           (concat
+                                                                             [freq-key gate-key]
+                                                                             (for [wave ["tri" "saw" "sqr" "noise"]]
+                                                                               (keyword (str "osc." osc-num ".wave." wave)))))]
+                                            #_ (js/console.log "EXPAND for osc" osc-num
+                                                            "at time" time ":" (pr-str event-for-osc)
+                                                            "duration:" duration
+                                                            "has-freq?" has-freq?
+                                                            "has-explicit-gate?" has-explicit-gate?
+                                                            "wave-bits:" wave-bits)
+                                            (cond
+                                              duration
+                                              (let [gate-on-event (assoc event-for-osc gate-key 1)
+                                                    gate-off-time (Math/round (+ time (* duration quarter-note-ms)))
+                                                    gate-off-event {gate-key 0}]
+                                                [{:time time :event gate-on-event :type :gate-on :osc osc-num :wave-bits wave-bits}
+                                                 {:time gate-off-time :event gate-off-event :type :gate-off :osc osc-num :wave-bits wave-bits}])
 
-                               (and has-freq? (not has-explicit-gate?))
-                               [{:time time :event (assoc event-for-osc gate-key 1)
-                                 :type :gate-on :osc osc-num :wave-bits wave-bits}]
+                                              (and has-freq? (not has-explicit-gate?))
+                                              [{:time time :event (assoc event-for-osc gate-key 1)
+                                                :type :gate-on :osc osc-num :wave-bits wave-bits}]
 
-                               :else
-                               [{:time time :event event-for-osc :type :reg-write :osc osc-num :wave-bits wave-bits}])))
-                         osc-nums)))))
+                                              :else
+                                              [{:time time :event event-for-osc :type :reg-write :osc osc-num :wave-bits wave-bits}])))
+                                        osc-nums)
+                           filter-event (when (seq filter-keys)
+                                          [{:time time
+                                            :event (select-keys event filter-keys)
+                                            :type :reg-write
+                                            :osc :filter}])]
+                       (concat osc-events filter-event)))))
          (filter identity))))
 
 (defn now []
@@ -443,50 +462,92 @@
 (defn execute-event [port event-info]
   (let [{:keys [event osc type wave-bits]} event-info]
     #_ (js/console.log (str "EVENT at " (now) "ms:") (pr-str event-info))
-    (p/do!
-      (let [sorted-keys (sort-by
-                          (fn [k]
-                            (cond
-                              (re-matches #"osc\.\d+\.freq" (name k)) 0
-                              (re-matches #"osc\.\d+\.wave\..*" (name k)) 1
-                              (re-matches #"osc\.\d+\.gate" (name k)) 2
-                              :else 3))
-                          (keys event))]
-        (p/loop [ks sorted-keys]
-          (when (seq ks)
-            (p/let [k (first ks)
-                    v (get event k)
-                    key-name (name k)
-                    _ (cond
-                        (re-matches #"osc\.\d+\.freq" key-name)
-                        (when-let [freq-hz (note->frequency v)]
-                          #_
-                          (js/console.log "Writing frequency" freq-hz
-                                          "Hz to osc" osc)
-                          (write-frequency port osc freq-hz))
+    (cond
+      (= osc :filter)
+      (p/do!
+        (when-let [freq-hz (get event :filter.freq)]
+          (let [sid-value (filter-freq->sid-value freq-hz)
+                fc-lo (bit-and sid-value 0x07)
+                fc-hi (bit-shift-right sid-value 3)]
+            ; (js/console.log "Filter freq:" freq-hz sid-value fc-lo fc-hi)
+            (p/do!
+              (write-sid-register port 0x15 fc-lo)
+              (write-sid-register port 0x16 fc-hi))))
 
-                        (re-matches #"osc\.\d+\.wave\..*" key-name)
-                        (when (and wave-bits (> wave-bits 0))
+        (let [res-present? (contains? event :filter.resonance)
+              res (get event :filter.resonance)
+              r-bits (if res-present? (bit-shift-left (js/Math.min 15 (js/Math.max 0 res)) 4) 0)
+              r-mask (if res-present? 0xF0 0)
+
+              f1-present? (contains? event :filter.osc.1)
+              f2-present? (contains? event :filter.osc.2)
+              f3-present? (contains? event :filter.osc.3)
+              f1 (get event :filter.osc.1)
+              f2 (get event :filter.osc.2)
+              f3 (get event :filter.osc.3)
+
+              rt-bits (bit-or (if (= 1 f1) 0x01 0) (if (= 1 f2) 0x02 0) (if (= 1 f3) 0x04 0))
+              rt-mask (bit-or (if f1-present? 0x01 0) (if f2-present? 0x02 0) (if f3-present? 0x04 0))]
+          (when (or res-present? f1-present? f2-present? f3-present?)
+            (update-register port 0x17 (bit-or r-bits rt-bits) (bit-or r-mask rt-mask))))
+
+        (let [lp-present? (contains? event :filter.mode.lp)
+              bp-present? (contains? event :filter.mode.bp)
+              hp-present? (contains? event :filter.mode.hp)
+              lp (get event :filter.mode.lp)
+              bp (get event :filter.mode.bp)
+              hp (get event :filter.mode.hp)
+
+              m-bits (bit-or (if (= 1 lp) SID_FILTER_LP 0) (if (= 1 bp) SID_FILTER_BP 0) (if (= 1 hp) SID_FILTER_HP 0))
+              m-mask (bit-or (if lp-present? SID_FILTER_LP 0) (if bp-present? SID_FILTER_BP 0) (if hp-present? SID_FILTER_HP 0))]
+          (when (or lp-present? bp-present? hp-present?)
+            (update-register port 0x18 m-bits m-mask))))
+
+      :else ; Oscillator event
+      (p/do!
+        (let [sorted-keys (sort-by
+                            (fn [k]
+                              (cond
+                                (re-matches #"osc\.\d+\.freq" (name k)) 0
+                                (re-matches #"osc\.\d+\.wave\..*" (name k)) 1
+                                (re-matches #"osc\.\d+\.gate" (name k)) 2
+                                :else 3))
+                            (keys event))]
+          (p/loop [ks sorted-keys]
+            (when (seq ks)
+              (p/let [k (first ks)
+                      v (get event k)
+                      key-name (name k)
+                      _ (cond
+                          (re-matches #"osc\.\d+\.freq" key-name)
+                          (when-let [freq-hz (note->frequency v)]
+                            #_
+                            (js/console.log "Writing frequency" freq-hz
+                                            "Hz to osc" osc)
+                            (write-frequency port osc freq-hz))
+
+                          (re-matches #"osc\.\d+\.wave\..*" key-name)
+                          (when (and wave-bits (> wave-bits 0))
+                            (when-let [base-reg (get-osc-registers osc)]
+                              (let [ctrl-reg (+ base-reg 0x04)
+                                    waveform-mask (bit-or SID_TRIANGLE SID_SAWTOOTH SID_PULSE SID_NOISE)]
+                                #_
+                                (js/console.log "Writing waveform bits"
+                                                (str "0x" (.toString wave-bits 16))
+                                                "to osc" osc)
+                                (update-register port ctrl-reg wave-bits waveform-mask))))
+
+                          (re-matches #"osc\.\d+\.gate" key-name)
                           (when-let [base-reg (get-osc-registers osc)]
-                            (let [ctrl-reg (+ base-reg 0x04)
-                                  waveform-mask (bit-or SID_TRIANGLE SID_SAWTOOTH SID_PULSE SID_NOISE)]
-                              #_
-                              (js/console.log "Writing waveform bits"
-                                              (str "0x" (.toString wave-bits 16))
-                                              "to osc" osc)
-                              (update-register port ctrl-reg wave-bits waveform-mask))))
-
-                        (re-matches #"osc\.\d+\.gate" key-name)
-                        (when-let [base-reg (get-osc-registers osc)]
-                          (let [ctrl-reg (+ base-reg 0x04)]
-                            ; (js/console.log "Writing gate" v "to osc" osc)
-                            (if (= v 1)
-                              (update-register port ctrl-reg SID_GATE nil)
-                              (update-register port ctrl-reg 0x00 SID_GATE)))))]
-              (p/recur (rest ks))))))
-      (cond
-        (= type :gate-on) (swap! state update :active-gates conj osc)
-        (= type :gate-off) (swap! state update :active-gates disj osc)))))
+                            (let [ctrl-reg (+ base-reg 0x04)]
+                              ; (js/console.log "Writing gate" v "to osc" osc)
+                              (if (= v 1)
+                                (update-register port ctrl-reg SID_GATE nil)
+                                (update-register port ctrl-reg 0x00 SID_GATE)))))]
+                (p/recur (rest ks))))))
+        (cond
+          (= type :gate-on) (swap! state update :active-gates conj osc)
+          (= type :gate-off) (swap! state update :active-gates disj osc))))))
 
 (defn schedule-event [port now-ms time-ms event-info]
   (let [delay-ms (- time-ms now-ms)]
