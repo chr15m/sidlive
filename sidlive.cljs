@@ -38,7 +38,8 @@
   {0x04 SID_SAWTOOTH
    0x0B SID_SAWTOOTH
    0x12 SID_SAWTOOTH
-   0x18 (bit-or SID_3_OFF 0x01)}) ; Register 0x18 is MODE_VOL
+   0x18 0x01   ; Register 0x18 is MODE_VOL
+   #_#_ 0x18 (bit-or SID_3_OFF 0x0F)}) ; Register 0x18 is MODE_VOL
 
 (def state (atom {:loop-data nil
                   :port nil
@@ -87,6 +88,14 @@
   [freq-hz]
   (let [fclk 1000000
         sid-value (js/Math.round (* freq-hz (/ 16777216 fclk)))]
+    sid-value))
+
+(defn pulse-width->sid-value
+  "Convert pulse width percentage (0-100) to 12-bit SID value.
+   50% duty cycle = 2048, which produces a square wave."
+  [pw-percent]
+  (let [clamped-percent (js/Math.max 0 (js/Math.min 100 pw-percent))
+        sid-value (js/Math.round (* clamped-percent 40.95))]
     sid-value))
 
 (defn filter-freq->sid-value
@@ -426,7 +435,8 @@
                                                                            (concat
                                                                              [freq-key gate-key]
                                                                              (for [wave ["tri" "saw" "sqr" "noise"]]
-                                                                               (keyword (str "osc." osc-num ".wave." wave)))))]
+                                                                               (keyword (str "osc." osc-num ".wave." wave)))
+                                                                             [(keyword (str "osc." osc-num ".pulse-width"))]))]
                                             #_ (js/console.log "EXPAND for osc" osc-num
                                                             "at time" time ":" (pr-str event-for-osc)
                                                             "duration:" duration
@@ -509,9 +519,10 @@
                             (fn [k]
                               (cond
                                 (re-matches #"osc\.\d+\.freq" (name k)) 0
-                                (re-matches #"osc\.\d+\.wave\..*" (name k)) 1
-                                (re-matches #"osc\.\d+\.gate" (name k)) 2
-                                :else 3))
+                                (re-matches #"osc\.\d+\.pulse-width" (name k)) 1
+                                (re-matches #"osc\.\d+\.wave\..*" (name k)) 2
+                                (re-matches #"osc\.\d+\.gate" (name k)) 3
+                                :else 4))
                             (keys event))]
           (p/loop [ks sorted-keys]
             (when (seq ks)
@@ -521,26 +532,29 @@
                       _ (cond
                           (re-matches #"osc\.\d+\.freq" key-name)
                           (when-let [freq-hz (note->frequency v)]
-                            #_
-                            (js/console.log "Writing frequency" freq-hz
-                                            "Hz to osc" osc)
                             (write-frequency port osc freq-hz))
+
+                          (re-matches #"osc\.\d+\.pulse-width" key-name)
+                          (when-let [base-reg (get-osc-registers osc)]
+                            (let [pw-sid-value (pulse-width->sid-value v)
+                                  pw-lo (bit-and pw-sid-value 0xFF)
+                                  pw-hi (bit-and (bit-shift-right pw-sid-value 8) 0x0F)
+                                  pw-lo-reg (+ base-reg 0x02)
+                                  pw-hi-reg (+ base-reg 0x03)]
+                              (p/do!
+                                (write-sid-register port pw-lo-reg pw-lo)
+                                (write-sid-register port pw-hi-reg pw-hi))))
 
                           (re-matches #"osc\.\d+\.wave\..*" key-name)
                           (when (and wave-bits (> wave-bits 0))
                             (when-let [base-reg (get-osc-registers osc)]
                               (let [ctrl-reg (+ base-reg 0x04)
                                     waveform-mask (bit-or SID_TRIANGLE SID_SAWTOOTH SID_PULSE SID_NOISE)]
-                                #_
-                                (js/console.log "Writing waveform bits"
-                                                (str "0x" (.toString wave-bits 16))
-                                                "to osc" osc)
                                 (update-register port ctrl-reg wave-bits waveform-mask))))
 
                           (re-matches #"osc\.\d+\.gate" key-name)
                           (when-let [base-reg (get-osc-registers osc)]
                             (let [ctrl-reg (+ base-reg 0x04)]
-                              ; (js/console.log "Writing gate" v "to osc" osc)
                               (if (= v 1)
                                 (update-register port ctrl-reg SID_GATE nil)
                                 (update-register port ctrl-reg 0x00 SID_GATE)))))]
@@ -565,7 +579,7 @@
         (assoc event-info :timer timer)))))
 
 (defn fire-immediate-gate-off [port osc]
-  (js/console.log (now) "Firing immediate gate-off for osc" osc)
+  ; (js/console.log (now) "Firing immediate gate-off for osc" osc)
   (when-let [base-reg (get-osc-registers osc)]
     (let [ctrl-reg (+ base-reg 0x04)]
       (update-register port ctrl-reg 0x00 SID_GATE))))
